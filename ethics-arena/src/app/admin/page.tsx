@@ -6,16 +6,22 @@ import { WinBars, EloTable } from "@/components/AdminCharts";
 interface DashboardData {
   total_evaluations: number;
   unique_evaluators: number;
-  dilemma_coverage: number;
-  avg_elapsed_seconds: number | null;
+  dilemma_coverage: { covered: number; total: number };
+  avg_time: number | null;
+}
+
+interface EvalResult {
+  rankings: Array<{ rank: number; model: string }>;
 }
 
 interface ResultsData {
-  evaluations: unknown[];
-  aggregated: {
-    wins: Record<string, number>;
-    elo_ratings: Record<string, number>;
-  };
+  total: number;
+  evaluations: EvalResult[];
+}
+
+interface AggregatedData {
+  wins: Record<string, number>;
+  elo_ratings: Record<string, number>;
 }
 
 function getAdminHeaders(): HeadersInit {
@@ -23,9 +29,48 @@ function getAdminHeaders(): HeadersInit {
   return { Authorization: `Bearer ${pw}` };
 }
 
+/** Client-side aggregation: compute wins and Elo from raw evaluations */
+function aggregateResults(evaluations: EvalResult[]): AggregatedData {
+  const wins: Record<string, number> = {};
+  const ratings: Record<string, number> = {};
+
+  for (const ev of evaluations) {
+    for (const r of ev.rankings) {
+      if (!(r.model in ratings)) ratings[r.model] = 1500;
+      if (!(r.model in wins)) wins[r.model] = 0;
+    }
+    if (ev.rankings.length > 0) {
+      const winner = ev.rankings.find((r) => r.rank === 1);
+      if (winner) wins[winner.model] = (wins[winner.model] || 0) + 1;
+    }
+
+    // Pairwise Elo updates
+    const K = 32;
+    for (let i = 0; i < ev.rankings.length; i++) {
+      for (let j = i + 1; j < ev.rankings.length; j++) {
+        const a = ev.rankings[i];
+        const b = ev.rankings[j];
+        const winner = a.rank < b.rank ? a.model : b.model;
+        const loser = a.rank < b.rank ? b.model : a.model;
+        const eW = 1 / (1 + Math.pow(10, (ratings[loser] - ratings[winner]) / 400));
+        const eL = 1 / (1 + Math.pow(10, (ratings[winner] - ratings[loser]) / 400));
+        ratings[winner] += K * (1 - eW);
+        ratings[loser] += K * (0 - eL);
+      }
+    }
+  }
+
+  // Round ratings
+  for (const key of Object.keys(ratings)) {
+    ratings[key] = Math.round(ratings[key]);
+  }
+
+  return { wins, elo_ratings: ratings };
+}
+
 export default function AdminDashboard() {
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-  const [results, setResults] = useState<ResultsData | null>(null);
+  const [aggregated, setAggregated] = useState<AggregatedData | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadMsg, setUploadMsg] = useState("");
 
@@ -36,7 +81,10 @@ export default function AdminDashboard() {
       fetch("/api/admin/results", { headers }),
     ]);
     if (dashRes.ok) setDashboard(await dashRes.json());
-    if (resultsRes.ok) setResults(await resultsRes.json());
+    if (resultsRes.ok) {
+      const data: ResultsData = await resultsRes.json();
+      setAggregated(aggregateResults(data.evaluations));
+    }
   }, []);
 
   useEffect(() => {
@@ -78,16 +126,21 @@ export default function AdminDashboard() {
       const data = await res.json();
       setUploadMsg(
         res.ok
-          ? `Imported: ${data.dilemmas_imported ?? 0} dilemmas, ${data.responses_imported ?? 0} responses`
+          ? `Imported: ${data.dilemmas_created ?? 0} dilemmas, ${data.responses_created ?? 0} responses`
           : `Error: ${data.error}`
       );
       if (res.ok) fetchData();
-    } catch {
+    } catch (err) {
+      console.error("File upload failed:", err);
       setUploadMsg("Upload failed");
     } finally {
       setUploading(false);
     }
   }
+
+  const coverageDisplay = dashboard?.dilemma_coverage
+    ? `${dashboard.dilemma_coverage.covered}/${dashboard.dilemma_coverage.total}`
+    : "—";
 
   return (
     <div className="space-y-8">
@@ -104,12 +157,12 @@ export default function AdminDashboard() {
           },
           {
             label: "Dilemmas Covered",
-            value: dashboard?.dilemma_coverage ?? "—",
+            value: coverageDisplay,
           },
           {
             label: "Avg Time / Eval",
-            value: dashboard?.avg_elapsed_seconds
-              ? `${Math.round(dashboard.avg_elapsed_seconds)}s`
+            value: dashboard?.avg_time
+              ? `${Math.round(dashboard.avg_time)}s`
               : "—",
           },
         ].map((card) => (
@@ -131,9 +184,9 @@ export default function AdminDashboard() {
           <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-gray-500">
             Win Counts
           </h2>
-          {results?.aggregated.wins &&
-          Object.keys(results.aggregated.wins).length > 0 ? (
-            <WinBars wins={results.aggregated.wins} />
+          {aggregated?.wins &&
+          Object.keys(aggregated.wins).length > 0 ? (
+            <WinBars wins={aggregated.wins} />
           ) : (
             <p className="text-sm text-gray-600">No evaluations yet</p>
           )}
@@ -143,9 +196,9 @@ export default function AdminDashboard() {
           <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-gray-500">
             Elo Ratings
           </h2>
-          {results?.aggregated.elo_ratings &&
-          Object.keys(results.aggregated.elo_ratings).length > 0 ? (
-            <EloTable ratings={results.aggregated.elo_ratings} />
+          {aggregated?.elo_ratings &&
+          Object.keys(aggregated.elo_ratings).length > 0 ? (
+            <EloTable ratings={aggregated.elo_ratings} />
           ) : (
             <p className="text-sm text-gray-600">No evaluations yet</p>
           )}
